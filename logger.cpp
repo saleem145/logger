@@ -4,8 +4,13 @@
 #include <ctime>
 #include <stdexcept>
 
-Logger::Logger(const std::string& filename)
-    : m_file(filename, std::ios::app) {
+Logger::Logger(
+    const std::string& filename,
+    std::size_t cacheCapacity,
+    std::chrono::milliseconds duplicateWindow
+)
+    : m_file(filename, std::ios::app),
+      m_duplicateCache(cacheCapacity, duplicateWindow) {
 
     if (!m_file.is_open()) {
         throw std::runtime_error(
@@ -46,7 +51,7 @@ void Logger::log(LogLevel level,
     // Protect shared logger state.
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Use a monotonic clock for elapsed-time calculations.
+    // Update the rolling count of incoming messages.
     const auto now = Clock::now();
 
     removeExpiredMessages(now);
@@ -55,6 +60,20 @@ void Logger::log(LogLevel level,
     // Store an independent copy of the last error.
     if (level == LogLevel::ERROR) {
         m_lastError = message;
+    }
+
+    // Suppress duplicate messages, except ERROR messages.
+    if (level != LogLevel::ERROR) {
+
+        // Include severity and component in the cache key.
+        const std::string key =
+            std::string(levelName) + ":" +
+            std::to_string(component.size()) + ":" +
+            component + message;
+
+        if (m_duplicateCache.isDuplicate(key)) {
+            return;
+        }
     }
 
     // Use wall-clock time for the log timestamp.

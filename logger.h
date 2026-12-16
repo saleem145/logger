@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lru_cache.h"
+
 #include <sys/time.h>
 #include <chrono>
 #include <deque>
@@ -17,7 +19,12 @@ enum class LogLevel {
 
 class Logger {
 public:
-    explicit Logger(const std::string& filename);
+    explicit Logger(
+        const std::string& filename,
+        std::size_t cacheCapacity = 1000,
+        std::chrono::milliseconds duplicateWindow =
+            std::chrono::seconds(5)
+    );
 
     void log(LogLevel level,
              std::string component,
@@ -39,6 +46,8 @@ private:
     std::ofstream m_file;
     std::deque<Clock::time_point> m_recent;
     std::optional<std::string> m_lastError;
+
+    LRUCache m_duplicateCache;
 
     mutable std::mutex m_mutex;
 };
