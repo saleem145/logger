@@ -1,101 +1,134 @@
-#include <sys/time.h>
-#include <stdio.h>
-#include <time.h>
-#include <fstream>
-#include <iostream>
-#include <list>
-#include <map>
-#include <string>
+#include "logger.h"
 
-#define LOG_LEVEL_DEBUG 0
-#define LOG_LEVEL_INFO  1
-#define LOG_LEVEL_WARN  2
-#define LOG_LEVEL_ERROR 3
+#include <cstdio>
+#include <ctime>
+#include <stdexcept>
 
-class Logger {
-public:
-    Logger(std::string filename) {
-        m_file.open(filename.c_str(), std::ios::app);
-        m_lastError = NULL;
-        m_levelNames[LOG_LEVEL_DEBUG] = "DEBUG";
-        m_levelNames[LOG_LEVEL_INFO]  = "INFO";
-        m_levelNames[LOG_LEVEL_WARN]  = "WARN";
-        m_levelNames[LOG_LEVEL_ERROR] = "ERROR";
+Logger::Logger(const std::string& filename)
+    : m_file(filename, std::ios::app) {
+
+    if (!m_file.is_open()) {
+        throw std::runtime_error(
+            "Unable to open log file: " + filename
+        );
+    }
+}
+
+const char* Logger::getLevelName(LogLevel level) {
+    switch (level) {
+        case LogLevel::DEBUG:
+            return "DEBUG";
+
+        case LogLevel::INFO:
+            return "INFO";
+
+        case LogLevel::WARN:
+            return "WARN";
+
+        case LogLevel::ERROR:
+            return "ERROR";
     }
 
-    void log(int level, std::string component, char* message) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
+    throw std::invalid_argument("Invalid log level");
+}
 
-        m_recent.push_back(now);
-        struct timeval oldest = m_recent.front();
-        long elapsedUsec = (now.tv_sec - oldest.tv_sec) * 1000000L
-                         + (now.tv_usec - oldest.tv_usec);
-        if (elapsedUsec > 1000000L) {
-            m_recent.pop_front();
-        }
+void Logger::log(LogLevel level,
+                 std::string component,
+                 const char* message) {
 
-        if (level == LOG_LEVEL_ERROR) {
-            m_lastError = message;
-        }
+    // Validate inputs before modifying logger state.
+    const char* levelName = getLevelName(level);
 
-        m_file << getTimestamp(now) << " [" << m_levelNames[level] << "] "
-               << component << ": " << message << '\n';
-
-        if (level <= LOG_LEVEL_INFO) {
-            m_file.flush();
-        }
+    if (message == nullptr) {
+        throw std::invalid_argument("Null log message");
     }
 
-    int getMessagesLastSecond() {
-        return m_recent.size();
+    // Protect shared logger state.
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    // Use a monotonic clock for elapsed-time calculations.
+    const auto now = Clock::now();
+
+    removeExpiredMessages(now);
+    m_recent.push_back(now);
+
+    // Store an independent copy of the last error.
+    if (level == LogLevel::ERROR) {
+        m_lastError = message;
     }
 
-    char* getLastError() {
-        return m_lastError;
+    // Use wall-clock time for the log timestamp.
+    struct timeval tv;
+
+    if (gettimeofday(&tv, nullptr) != 0) {
+        throw std::runtime_error(
+            "Unable to obtain timestamp"
+        );
     }
 
-private:
-    std::string getTimestamp(struct timeval tv) {
-        time_t seconds = tv.tv_sec;
-        char timeOfDay[16];
-        strftime(timeOfDay, sizeof(timeOfDay), "%H:%M:%S", localtime(&seconds));
-        char result[32];
-        sprintf(result, "%s.%06ld", timeOfDay, static_cast<long>(tv.tv_usec));
-        return result;
+    m_file << getTimestamp(tv)
+           << " [" << levelName << "] "
+           << component << ": " << message << '\n';
+
+    // Immediately flush higher-severity messages.
+    if (level >= LogLevel::WARN) {
+        m_file.flush();
     }
 
-    std::ofstream m_file;
-    std::map<int, std::string> m_levelNames;
-    std::list<struct timeval> m_recent;
-    char* m_lastError;
-};
+    // Check for file write or flush failures.
+    if (!m_file) {
+        throw std::runtime_error(
+            "Unable to write to log file"
+        );
+    }
+}
 
-int main() {
-    Logger logger("app.log");
-    char buf[256];
+void Logger::removeExpiredMessages(Clock::time_point now) {
+    while (!m_recent.empty() &&
+           now - m_recent.front() >= std::chrono::seconds(1)) {
+        m_recent.pop_front();
+    }
+}
 
-    for (int i = 0; i < 5; ++i) {
-        sprintf(buf, "AAPL 261218C00200000 bid=%.2f ask=%.2f",
-                5.10 + i * 0.01, 5.20 + i * 0.01);
-        logger.log(LOG_LEVEL_DEBUG, "MarketData", buf);
+int Logger::getMessagesLastSecond() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    removeExpiredMessages(Clock::now());
+
+    return m_recent.size();
+}
+
+std::optional<std::string> Logger::getLastError() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    return m_lastError;
+}
+
+std::string Logger::getTimestamp(struct timeval tv) {
+    time_t seconds = tv.tv_sec;
+
+    struct tm timeInfo;
+
+    // Thread-safe conversion to local time.
+    if (localtime_r(&seconds, &timeInfo) == nullptr) {
+        throw std::runtime_error(
+            "Unable to convert timestamp"
+        );
     }
 
-    sprintf(buf, "Order %d rejected for client %s: %s",
-            10001, "ACME", "price out of range");
-    logger.log(LOG_LEVEL_ERROR, "OrderRouter", buf);
+    char timeOfDay[16];
 
-    sprintf(buf, "Order %d rejected for client %s: %s",
-            10002, "GLOBEX", "price out of range");
-    logger.log(LOG_LEVEL_ERROR, "OrderRouter", buf);
-
-    sprintf(buf, "Heartbeat from exchange %s", "CBOE");
-    logger.log(LOG_LEVEL_INFO, "Session", buf);
-
-    std::cout << "Messages in last second: "
-              << logger.getMessagesLastSecond() << '\n';
-    if (logger.getLastError() != NULL) {
-        std::cout << "Last error: " << logger.getLastError() << '\n';
+    if (strftime(timeOfDay, sizeof(timeOfDay),
+                 "%H:%M:%S", &timeInfo) == 0) {
+        throw std::runtime_error(
+            "Unable to format timestamp"
+        );
     }
-    return 0;
+
+    char result[32];
+
+    snprintf(result, sizeof(result), "%s.%06ld",
+             timeOfDay, static_cast<long>(tv.tv_usec));
+
+    return result;
 }

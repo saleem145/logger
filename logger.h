@@ -1,67 +1,44 @@
-#include "logger.h"
+#pragma once
 
-#include <cstdio>
-#include <ctime>
+#include <sys/time.h>
+#include <chrono>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <string>
 
-Logger::Logger(std::string filename) {
-    m_file.open(filename.c_str(), std::ios::app);
+enum class LogLevel {
+    DEBUG = 0,
+    INFO  = 1,
+    WARN  = 2,
+    ERROR = 3
+};
 
-    m_lastError = nullptr;
+class Logger {
+public:
+    explicit Logger(const std::string& filename);
 
-    m_levelNames[LOG_LEVEL_DEBUG] = "DEBUG";
-    m_levelNames[LOG_LEVEL_INFO]  = "INFO";
-    m_levelNames[LOG_LEVEL_WARN]  = "WARN";
-    m_levelNames[LOG_LEVEL_ERROR] = "ERROR";
-}
+    void log(LogLevel level,
+             std::string component,
+             const char* message);
 
-void Logger::log(int level, std::string component, char* message) {
-    struct timeval now;
-    gettimeofday(&now, nullptr);
+    int getMessagesLastSecond();
 
-    m_recent.push_back(now);
+    std::optional<std::string> getLastError() const;
 
-    struct timeval oldest = m_recent.front();
+private:
+    using Clock = std::chrono::steady_clock;
 
-    long elapsedUsec = (now.tv_sec - oldest.tv_sec) * 1000000L
-                     + (now.tv_usec - oldest.tv_usec);
+    static const char* getLevelName(LogLevel level);
 
-    if (elapsedUsec > 1000000L) {
-        m_recent.pop_front();
-    }
+    std::string getTimestamp(struct timeval tv);
 
-    if (level == LOG_LEVEL_ERROR) {
-        m_lastError = message;
-    }
+    void removeExpiredMessages(Clock::time_point now);
 
-    m_file << getTimestamp(now)
-           << " [" << m_levelNames[level] << "] "
-           << component << ": " << message << '\n';
+    std::ofstream m_file;
+    std::deque<Clock::time_point> m_recent;
+    std::optional<std::string> m_lastError;
 
-    if (level <= LOG_LEVEL_INFO) {
-        m_file.flush();
-    }
-}
-
-int Logger::getMessagesLastSecond() {
-    return m_recent.size();
-}
-
-char* Logger::getLastError() {
-    return m_lastError;
-}
-
-std::string Logger::getTimestamp(struct timeval tv) {
-    time_t seconds = tv.tv_sec;
-
-    char timeOfDay[16];
-
-    strftime(timeOfDay, sizeof(timeOfDay),
-             "%H:%M:%S", localtime(&seconds));
-
-    char result[32];
-
-    snprintf(result, sizeof(result), "%s.%06ld",
-             timeOfDay, static_cast<long>(tv.tv_usec));
-
-    return result;
-}
+    mutable std::mutex m_mutex;
+};
